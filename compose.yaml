@@ -1,4 +1,15 @@
 services:
+  web:
+    profiles: ["web"]
+    build:
+      context: ./apps/web
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      OPSREPLAY_API_BASE_URL: "http://backend:8000"
+    depends_on:
+      - backend
+      
   backend:
     build:
       context: ./backend

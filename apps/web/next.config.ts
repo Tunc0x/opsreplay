@@ -12,4 +12,8 @@ const nextConfig: NextConfig = {
   },
 };
 
+if (process.env.OPSREPLAY_STANDALONE === "1") {
+  nextConfig.output = "standalone";
+}
+
 export default nextConfig;

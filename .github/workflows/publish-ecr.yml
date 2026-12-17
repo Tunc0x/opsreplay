@@ -1,0 +1,111 @@
+name: Publish images to ECR
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+# prevents two publishing jobs from running simultaneously
+concurrency:
+  group: opsreplay-ecr-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Tunc0x/opsreplay' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    # Check whether our CI pipelines passed
+    steps:
+      - name: Check all three CI results for this main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for workflow in backend-ci.yml frontend-ci.yml docker-ci.yml; do
+            result=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?event=push&branch=main&head_sha=${GITHUB_SHA}&per_page=1" \
+              --jq '.workflow_runs[0].conclusion // "pending or missing"')
+            echo "$workflow - $result"
+            if [[ "$result" != "success" ]]; then
+              echo "::error::Wait for all three CI runs to pass on main for $GITHUB_SHA."
+              exit 1
+            fi
+          done
+      # Download source code
+      - name: Check out the selected commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Finish both builds before requesting AWS credentials or uploading anything.
+      - name: Build backend and web images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "opsreplay/backend:$GITHUB_SHA" ./backend
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "opsreplay/web:$GITHUB_SHA" ./apps/web
+      # Authenticate with AWS
+      - name: Assume the ECR publisher role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_ROLE_ARN }}
+          aws-region: eu-north-1
+          mask-aws-account-id: true
+          role-duration-seconds: 900
+          role-session-name: opsreplay-${{ github.run_id }}
+
+      - name: Publish missing images and verify both ECR tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          arn=$(aws sts get-caller-identity --query Arn --output text)
+          [[ "$arn" == *":assumed-role/OpsReplayGitHubEcrPublisher/"* ]]
+          account=$(cut -d: -f5 <<< "$arn")
+          registry="${account}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+          # Keep the registry password out of the logs and the default Docker config.
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$registry"
+
+          lookup_tag() {
+            aws ecr batch-get-image --region "$AWS_REGION" \
+              --repository-name "$1" --image-ids "imageTag=$GITHUB_SHA" \
+              --output json
+          }
+
+          echo "### OpsReplay images for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          for repo in opsreplay/backend opsreplay/web; do
+            # ECR tags are immutable. A retry can reuse an already published tag.
+            response=$(lookup_tag "$repo")
+            if jq -e '.failures[0].failureCode == "ImageNotFound"' <<< "$response" >/dev/null; then
+              target="$registry/$repo:$GITHUB_SHA"
+              docker tag "$repo:$GITHUB_SHA" "$target"
+              docker push "$target"
+              response=$(lookup_tag "$repo")
+              status="published"
+            else
+              status="already present"
+            fi
+
+            digest=$(jq -r '.images[0].imageId.imageDigest // empty' <<< "$response")
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::Could not verify $repo at $GITHUB_SHA in ECR."
+              jq -r '.failures[]?.failureCode' <<< "$response"
+              exit 1
+            fi
+
+            echo "PASS - $repo ($status) - $digest"
+            echo "- $repo ($status) — $digest" >> "$GITHUB_STEP_SUMMARY"
+          done

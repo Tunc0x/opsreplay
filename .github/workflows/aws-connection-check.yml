@@ -1,0 +1,41 @@
+name: AWS connection check
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Assume the AWS role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_ROLE_ARN }}
+          aws-region: eu-north-1
+          mask-aws-account-id: true
+          role-duration-seconds: 900
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"}]}
+
+      - name: Verify AWS identity and ECR authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          arn=$(aws sts get-caller-identity --query Arn --output text)
+
+          [[ "$arn" == *":assumed-role/OpsReplayGitHubEcrPublisher/"* ]]
+
+          echo "PASS - GitHub assumed OpsReplayGitHubEcrPublisher"
+
+          aws ecr get-login-password --region eu-north-1 > /dev/null
+
+          echo "PASS - ECR issued an authorization token"
